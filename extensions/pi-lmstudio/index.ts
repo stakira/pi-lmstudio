@@ -1,4 +1,10 @@
-import type { ExtensionAPI, ProviderModelConfig } from "@mariozechner/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ProviderConfig,
+  ProviderModelConfig,
+} from "@earendil-works/pi-coding-agent";
+import type { ThinkingLevelMap } from "@earendil-works/pi-ai/providers/model-schema";
+import { typesafeSystemOneApi } from "@earendil-works/pi-ai/api/typesafe-system-one.lazy";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -26,7 +32,7 @@ interface Server {
 }
 
 function resolveValue(value: string): string {
-  if (value.startsWith('$')) {
+  if (value.startsWith("$")) {
     const envKey = value.slice(1);
     return process.env[envKey] ?? value;
   }
@@ -59,23 +65,36 @@ function resolveServers(): Server[] {
 
   if (Array.isArray(config.urls) && config.urls.length > 0) {
     if (config.url) {
-      console.error("LM Studio config has both 'url' and 'urls'; ignoring 'url'.");
+      console.error(
+        "LM Studio config has both 'url' and 'urls'; ignoring 'url'.",
+      );
     }
     const servers: Server[] = [];
     const seen = new Set<string>();
     for (const entry of config.urls) {
       if (!entry || !entry.name || !entry.url) {
-        console.error("LM Studio config 'urls' entry missing 'name' or 'url'; skipping:", entry);
+        console.error(
+          "LM Studio config 'urls' entry missing 'name' or 'url'; skipping:",
+          entry,
+        );
         continue;
       }
       const providerName = `${PROVIDER_PREFIX}/${entry.name}`;
       if (seen.has(providerName)) {
-        console.error(`LM Studio config has duplicate server name '${entry.name}'; last one wins.`);
+        console.error(
+          `LM Studio config has duplicate server name '${entry.name}'; last one wins.`,
+        );
       }
       seen.add(providerName);
       // Re-registering the same provider name overwrites, so keep the last entry.
-      const existing = servers.findIndex(s => s.providerName === providerName);
-      const server = { providerName, url: resolveValue(entry.url), token: entry.token ? resolveValue(entry.token) : undefined };
+      const existing = servers.findIndex(
+        (s) => s.providerName === providerName,
+      );
+      const server = {
+        providerName,
+        url: resolveValue(entry.url),
+        token: entry.token ? resolveValue(entry.token) : undefined,
+      };
       if (existing !== -1) servers[existing] = server;
       else servers.push(server);
     }
@@ -94,7 +113,7 @@ interface LMStudioLoadedInstance {
     flash_attention: boolean;
     num_experts: number;
     offload_kv_cache_to_gpu: boolean;
-  }
+  };
 }
 
 interface LMStudioModel {
@@ -103,7 +122,12 @@ interface LMStudioModel {
   key: string;
   display_name: string;
   architecture?: string;
-  quantization?: { name: string; bits_per_weight: number };
+  decision_type?: string;
+  has_vision_adapter?: boolean;
+  quantization?: {
+    name: string;
+    bits_per_weight: number;
+  };
   size_bytes: number;
   params_string: string | null;
   loaded_instances: LMStudioLoadedInstance[];
@@ -112,7 +136,10 @@ interface LMStudioModel {
   capabilities?: {
     vision?: boolean;
     trained_for_tool_use?: boolean;
-    reasoning?: { allowed_options: string[]; default: string };
+    reasoning?: {
+      allowed_options: string[];
+      default: string;
+    };
   };
   description?: string | null;
   variants: string[];
@@ -126,37 +153,100 @@ interface LMStudioResponse {
 /**
  * Helper to map LMStudioModel to Pi's model format
  */
-function mapModels(models: LMStudioModel[], providerName: string): ProviderModelConfig[] {
-  return models.map(m => ({
-    id: m.key,
-    name: m.display_name,
-    reasoning: m.capabilities?.reasoning !== undefined,
-    provider: providerName,
-    input: m.capabilities?.vision ? ["text", "image"] : ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: m.loaded_instances[0]?.config.context_length ?? m.max_context_length,
-    maxTokens: m.max_context_length,
-  }));
+function mapModels(
+  models: LMStudioModel[],
+  providerName: string,
+): ProviderModelConfig[] {
+  return models.map((m) => {
+    const isDecision = m.type === "decision";
+    const thinkingLevelMap: any = {
+      off: null,
+      minimal: null,
+      low: null,
+      medium: null,
+      high: null,
+      xhigh: null,
+      max: null,
+    };
+
+    if (m.capabilities?.reasoning !== undefined) {
+      for (const option of m.capabilities.reasoning.allowed_options ?? []) {
+        const level = option === "on" ? "max" : option;
+
+        if (
+          typeof level === "string" &&
+          Object.prototype.hasOwnProperty.call(thinkingLevelMap, level)
+        ) {
+          thinkingLevelMap[level as keyof ThinkingLevelMap] = level;
+        }
+      }
+    }
+
+    return {
+      id: m.key,
+      type: isDecision ? "classifier" : "chat",
+      api: isDecision ? "typesafe-system-one" : undefined,
+      name: m.display_name,
+      reasoning: m.capabilities?.reasoning !== undefined,
+      thinkingLevelMap:
+        m.capabilities?.reasoning !== undefined ? thinkingLevelMap : undefined,
+      provider: providerName,
+      input:
+        m.capabilities?.vision || m.has_vision_adapter
+          ? ["text", "image"]
+          : ["text"],
+      cost: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      },
+      contextWindow:
+        m.loaded_instances[0]?.config.context_length ?? m.max_context_length,
+      maxTokens: m.max_context_length,
+    };
+  });
 }
 
 /**
  * Fetch models from an LM Studio endpoint
  */
-async function fetchModels(url: string, providerName: string, token?: string): Promise<ProviderModelConfig[]> {
+async function fetchModels(
+  url: string,
+  providerName: string,
+  token?: string,
+): Promise<ProviderModelConfig[]> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 5000);
 
   const headers: Record<string, string> = {};
-  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
 
   try {
-    const response = await fetch(`${url}/api/v1/models`, { signal: controller.signal, headers });
-    if (!response.ok) throw new Error(`LM Studio HTTP status: ${response.status}`);
+    const response = await fetch(`${url}/api/v1/models`, {
+      signal: controller.signal,
+      headers,
+    });
+
+    if (!response.ok) {
+      throw new Error(`LM Studio HTTP status: ${response.status}`);
+    }
 
     const data: LMStudioResponse = await response.json();
-    return mapModels((data.models || []).filter(m => m.type === "llm"), providerName);
+
+    const supportedModels = (data.models || []).filter(
+      (m) => m.type === "llm" || m.type === "decision",
+    );
+
+    return mapModels(supportedModels, providerName);
   } catch (error: any) {
-    if (error.name === 'AbortError') throw new Error("LM Studio request timed out");
+    if (error.name === "AbortError") {
+      throw new Error("LM Studio request timed out");
+    }
+
     throw error;
   } finally {
     clearTimeout(timeoutId);
@@ -179,26 +269,53 @@ export default async function (pi: ExtensionAPI) {
       servers.map(async (s) => ({
         server: s,
         models: await fetchModels(s.url, s.providerName, s.token),
-      }))
+      })),
     );
 
     const nowRegistered = new Set<string>();
     for (const result of results) {
       if (result.status !== "fulfilled") continue;
       const { server, models } = result.value;
-      const providerConfig: any = {
+      const chatModels = models.filter((model) => model.type === "chat");
+      const classifierModels = models.filter(
+        (model) => model.type === "classifier",
+      );
+
+      const providerConfig: ProviderConfig = {
         baseUrl: `${server.url}/v1/`,
         api: "openai-completions",
-        models,
+        models: chatModels,
       };
+      const providerConfigClassifier: ProviderConfig = {
+        baseUrl: `${server.url}/v1/`,
+        api: "typesafe-system-one",
+        classifiers: {
+          "typesafe-system-one": typesafeSystemOneApi(),
+        },
+        models: classifierModels,
+      };
+
       if (server.token) {
         providerConfig.apiKey = server.token;
         providerConfig.authHeader = true;
+        providerConfigClassifier.apiKey = server.token;
+        providerConfigClassifier.authHeader = true;
       } else {
         providerConfig.apiKey = "lmstudio";
+        providerConfigClassifier.apiKey = "lmstudio";
       }
-      pi.registerProvider(server.providerName, providerConfig);
-      nowRegistered.add(server.providerName);
+
+      if (chatModels.length > 0) {
+        pi.registerProvider(server.providerName, providerConfig);
+        nowRegistered.add(server.providerName);
+      }
+      if (classifierModels.length > 0) {
+        pi.registerProvider(
+          server.providerName + "-decision",
+          providerConfigClassifier,
+        );
+        nowRegistered.add(server.providerName + "-decision");
+      }
     }
 
     // Unregister providers that were up last cycle but dropped or disappeared.
